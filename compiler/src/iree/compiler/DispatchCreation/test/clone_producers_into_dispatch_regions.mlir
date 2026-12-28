@@ -966,3 +966,119 @@ util.func public @dont_clone_gather_like(%arg0: tensor<4x1x4xi64>, %arg1: tensor
 //       CHECK:      %[[ATTENTION:.+]] = iree_linalg_ext.attention
 //       CHECK:        ins({{.*}}, %[[DISPATCHK]], %[[DISPATCHV]]
 //       CHECK:      flow.return %[[ATTENTION]]
+
+// -----
+
+// Do not clone a producer into a consumer that reads it at a constant index
+// along a non-unit dimension. Tiling cannot slice that dimension, so cloning
+// would materialize the whole producer result inside the dispatch.
+util.func public @dont_clone_into_dynamic_broadcast(%arg0: tensor<?x8xi16>) -> tensor<?x8xi32> {
+  %c0 = arith.constant 0 : index
+  %dim = tensor.dim %arg0, %c0 : tensor<?x8xi16>
+  %empty = tensor.empty(%dim) : tensor<?x8xi32>
+  %ext = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>,
+                       affine_map<(d0, d1) -> (d0, d1)>],
+      iterator_types = ["parallel", "parallel"]}
+      ins(%arg0 : tensor<?x8xi16>) outs(%empty : tensor<?x8xi32>) {
+    ^bb0(%in: i16, %out: i32):
+      %0 = arith.extsi %in : i16 to i32
+      linalg.yield %0 : i32
+  } -> tensor<?x8xi32>
+  %empty_out = tensor.empty(%dim) : tensor<?x8xi32>
+  %1 = flow.dispatch.region -> (tensor<?x8xi32>{%dim}) {
+    %bcast = linalg.generic {
+        indexing_maps = [affine_map<(d0, d1) -> (0, d1)>,
+                         affine_map<(d0, d1) -> (d0, d1)>],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%ext : tensor<?x8xi32>) outs(%empty_out : tensor<?x8xi32>) {
+      ^bb0(%in: i32, %out: i32):
+        linalg.yield %in : i32
+    } -> tensor<?x8xi32>
+    flow.return %bcast : tensor<?x8xi32>
+  }
+  util.return %1 : tensor<?x8xi32>
+}
+// CHECK-LABEL: util.func public @dont_clone_into_dynamic_broadcast
+//       CHECK:   %[[EXT:.+]] = flow.dispatch.region
+//       CHECK:     arith.extsi
+//       CHECK:     flow.return
+//       CHECK:   flow.dispatch.region
+//       CHECK:     linalg.generic
+//  CHECK-SAME:       ins(%[[EXT]] :
+//       CHECK:     flow.return
+
+// -----
+
+// A unit dimension indexed by a constant is the whole dimension, so the
+// producer can still be cloned.
+util.func public @clone_into_unit_broadcast(%arg0: tensor<1x8xi16>) -> tensor<4x8xi32> {
+  %empty = tensor.empty() : tensor<1x8xi32>
+  %ext = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>,
+                       affine_map<(d0, d1) -> (d0, d1)>],
+      iterator_types = ["parallel", "parallel"]}
+      ins(%arg0 : tensor<1x8xi16>) outs(%empty : tensor<1x8xi32>) {
+    ^bb0(%in: i16, %out: i32):
+      %0 = arith.extsi %in : i16 to i32
+      linalg.yield %0 : i32
+  } -> tensor<1x8xi32>
+  %empty_out = tensor.empty() : tensor<4x8xi32>
+  %1 = flow.dispatch.region -> (tensor<4x8xi32>) {
+    %bcast = linalg.generic {
+        indexing_maps = [affine_map<(d0, d1) -> (0, d1)>,
+                         affine_map<(d0, d1) -> (d0, d1)>],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%ext : tensor<1x8xi32>) outs(%empty_out : tensor<4x8xi32>) {
+      ^bb0(%in: i32, %out: i32):
+        linalg.yield %in : i32
+    } -> tensor<4x8xi32>
+    flow.return %bcast : tensor<4x8xi32>
+  }
+  util.return %1 : tensor<4x8xi32>
+}
+// CHECK-LABEL: util.func public @clone_into_unit_broadcast
+//       CHECK:   flow.dispatch.region
+//       CHECK:     %[[EXT:.+]] = linalg.generic
+//       CHECK:       arith.extsi
+//       CHECK:     linalg.generic
+//  CHECK-SAME:       ins(%[[EXT]] :
+//       CHECK:     flow.return
+
+// -----
+
+// An identity consumer still clones the producer.
+util.func public @clone_bitextend_into_elementwise(%arg0: tensor<?x8xi16>) -> tensor<?x8xi32> {
+  %c0 = arith.constant 0 : index
+  %dim = tensor.dim %arg0, %c0 : tensor<?x8xi16>
+  %empty = tensor.empty(%dim) : tensor<?x8xi32>
+  %ext = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>,
+                       affine_map<(d0, d1) -> (d0, d1)>],
+      iterator_types = ["parallel", "parallel"]}
+      ins(%arg0 : tensor<?x8xi16>) outs(%empty : tensor<?x8xi32>) {
+    ^bb0(%in: i16, %out: i32):
+      %0 = arith.extsi %in : i16 to i32
+      linalg.yield %0 : i32
+  } -> tensor<?x8xi32>
+  %empty_out = tensor.empty(%dim) : tensor<?x8xi32>
+  %1 = flow.dispatch.region -> (tensor<?x8xi32>{%dim}) {
+    %ew = linalg.generic {
+        indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>,
+                         affine_map<(d0, d1) -> (d0, d1)>],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%ext : tensor<?x8xi32>) outs(%empty_out : tensor<?x8xi32>) {
+      ^bb0(%in: i32, %out: i32):
+        linalg.yield %in : i32
+    } -> tensor<?x8xi32>
+    flow.return %ew : tensor<?x8xi32>
+  }
+  util.return %1 : tensor<?x8xi32>
+}
+// CHECK-LABEL: util.func public @clone_bitextend_into_elementwise
+//       CHECK:   flow.dispatch.region
+//       CHECK:     %[[EXT:.+]] = linalg.generic
+//       CHECK:       arith.extsi
+//       CHECK:     linalg.generic
+//  CHECK-SAME:       ins(%[[EXT]] :
+//       CHECK:     flow.return

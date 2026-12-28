@@ -1147,6 +1147,67 @@ static bool exceedsMaxDispatchBindingSize(int64_t bytes, int64_t baselineBytes,
   return bytes > maxDispatchBindingSize && bytes > baselineBytes;
 }
 
+/// Returns the indexing map used to read `use`, or a null map if `use` is not
+/// a structured operand with a representable map.
+static AffineMap getIndexingMapForUse(OpOperand &use) {
+  Operation *user = use.getOwner();
+  if (auto linalgOp = dyn_cast<linalg::LinalgOp>(user)) {
+    if (linalgOp.isDpsInput(&use) || linalgOp.isDpsInit(&use)) {
+      return linalgOp.getMatchingIndexingMap(&use);
+    }
+    return AffineMap();
+  }
+  if (auto fusionOp =
+          dyn_cast<IREE::LinalgExt::LinalgFusionOpInterface>(user)) {
+    return fusionOp.getMatchingIndexingMap(&use);
+  }
+  return AffineMap();
+}
+
+/// Returns true if `use` reads a ranked tensor at a constant index along a
+/// dimension whose size is not 1. Tiling cannot slice that dimension from the
+/// consumer's loops, so cloning a producer that materializes the full tensor
+/// leaves an unbounded temporary when the dimension is dynamic.
+static bool isConstantIndexReadAlongNonUnitDim(OpOperand &use) {
+  auto tensorType = dyn_cast<RankedTensorType>(use.get().getType());
+  if (!tensorType) {
+    return false;
+  }
+  AffineMap indexingMap = getIndexingMapForUse(use);
+  if (!indexingMap || indexingMap.getNumResults() != tensorType.getRank()) {
+    return false;
+  }
+  for (auto [dim, expr] : llvm::enumerate(indexingMap.getResults())) {
+    if (!isa<AffineConstantExpr>(expr)) {
+      continue;
+    }
+    if (tensorType.isDynamicDim(dim) || tensorType.getDimSize(dim) != 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Returns true if `value` is produced by a cloneable compute op and some use
+/// inside `opSet` reads it at a constant index along a non-unit dimension.
+static bool hasConstantIndexUseAlongNonUnitDim(
+    Value value, const llvm::SmallPtrSetImpl<Operation *> &opSet) {
+  Operation *definingOp = value.getDefiningOp();
+  if (!isa_and_nonnull<linalg::GenericOp, IREE::LinalgExt::GatherOp>(
+          definingOp)) {
+    return false;
+  }
+  for (OpOperand &use : value.getUses()) {
+    if (!isOpInside(use.getOwner(), opSet)) {
+      continue;
+    }
+    if (isConstantIndexReadAlongNonUnitDim(use)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Selects the producers to clone into a dispatch made of `ops`, starting from
 /// `inputs`, the values the dispatch uses from outside. Walks the use-def
 /// chains of the inputs and selects each producer that is cloneable, has no
@@ -1172,7 +1233,8 @@ selectProducersToClone(ArrayRef<Operation *> ops, ArrayRef<Value> inputs,
     Operation *definingOp = value.getDefiningOp();
     if (!definingOp || isOpInside(definingOp, opSet) ||
         !isCloneableIntoDispatchOp(definingOp, options) ||
-        (hasUnfusableUse && hasUnfusableUse(value))) {
+        (hasUnfusableUse && hasUnfusableUse(value)) ||
+        hasConstantIndexUseAlongNonUnitDim(value, opSet)) {
       continue;
     }
     result.push_back(definingOp);
