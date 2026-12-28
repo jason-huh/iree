@@ -127,6 +127,7 @@ iree_check_single_backend_test_suite(
 iree_check_single_backend_test_suite(
     name = "check_regression_vmvx",
     srcs = [
+        "dynamic_matmul_fill_lhs_issue_25566.mlir",
         "layernorm.mlir",
     ] + BACKEND_TESTS,
     driver = "local-task",

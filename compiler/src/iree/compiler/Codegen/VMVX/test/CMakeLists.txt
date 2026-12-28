@@ -16,6 +16,7 @@ iree_lit_test_suite(
   SRCS
     "assign_constant_ordinals.mlir"
     "custom_pass_pipeline.mlir"
+    "dynamic_matmul_fill_allocation.mlir"
     "link_executables.mlir"
     "lower_linalg_microkernels.mlir"
     "pipeline.mlir"

@@ -120,6 +120,7 @@ iree_check_single_backend_test_suite(
   NAME
     check_regression_vmvx
   SRCS
+    "dynamic_matmul_fill_lhs_issue_25566.mlir"
     "i1_inlined_constant.mlir"
     "layernorm.mlir"
     "linalg_ops.mlir"

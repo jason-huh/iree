@@ -10,10 +10,13 @@
 #include "iree/compiler/Codegen/Common/PassUtils.h"
 #include "iree/compiler/Codegen/Common/Passes.h"
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenAttrs.h"
+#include "iree/compiler/Codegen/Transforms/Transforms.h"
+#include "iree/compiler/Codegen/Utils/Utils.h"
 #include "iree/compiler/Codegen/VMVX/Passes.h"
 #include "iree/compiler/Dialect/LinalgExt/Transforms/Passes.h"
 #include "llvm/Support/Casting.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Pass/PassManager.h"
 
 namespace mlir::iree_compiler {
@@ -36,6 +39,43 @@ static llvm::cl::opt<bool> clEnableUKernelsDecomposeLinalgGeneric(
     llvm::cl::desc("Enables decomposition of linalg.generic ops when "
                    "ukernels are enabled (experimental)"),
     llvm::cl::init(true));
+
+// VMVX `memref.alloca` is lowered to a heap `vm.buffer.alloc`, so dynamic
+// allocations can keep their runtime sizes. The shared CPU allocation callback
+// pads dynamic dimensions to a static upper bound, which becomes the index
+// umax (`9007199254740991`) when a fused producer such as `linalg.fill` still
+// spans an untiled reduction dimension.
+static FailureOr<Value> vmvxAllocationFn(OpBuilder &builder, Location loc,
+                                         MemRefType memRefType,
+                                         ValueRange dynamicSizes,
+                                         unsigned alignment) {
+  auto funcOp =
+      builder.getInsertionPoint()->getParentOfType<mlir::FunctionOpInterface>();
+  if (funcOp && dynamicSizes.empty()) {
+    std::optional<Value> hoistedAllocation =
+        hoistOneStaticallyBoundAllocation<memref::AllocaOp>(
+            funcOp, builder, loc, memRefType, dynamicSizes, alignment);
+    if (hoistedAllocation) {
+      return hoistedAllocation.value();
+    }
+  }
+  return memref::AllocaOp::create(builder, loc, memRefType, dynamicSizes,
+                                  builder.getI64IntegerAttr(alignment))
+      .getResult();
+}
+
+static LogicalResult vmvxCopyFn(OpBuilder &builder, Location loc, Value from,
+                                Value to) {
+  createLinalgCopyOp(builder, loc, from, to);
+  return success();
+}
+
+static void addVMVXBufferizePasses(OpPassManager &funcPassManager) {
+  bufferization::BufferizationOptions::AllocationFn allocationFn =
+      vmvxAllocationFn;
+  bufferization::BufferizationOptions::MemCpyFn memcpyFn = vmvxCopyFn;
+  addIREEComprehensiveBufferizePasses(funcPassManager, allocationFn, memcpyFn);
+}
 
 static void addTileAndDistributePasses(OpPassManager &funcPassManager) {
   funcPassManager.addPass(
@@ -69,7 +109,7 @@ void addVMVXDefaultPassPipeline(OpPassManager &funcPassManager,
   }
 
   // Lower to buffers.
-  addCPUBufferizePasses(funcPassManager);
+  addVMVXBufferizePasses(funcPassManager);
 
   // Cleanup the IR that may now have unused loops.
   funcPassManager.addPass(createPropagateDispatchSizeBoundsPass());
