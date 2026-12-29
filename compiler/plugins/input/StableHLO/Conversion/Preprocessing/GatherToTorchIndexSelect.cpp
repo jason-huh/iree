@@ -111,36 +111,60 @@ struct GatherIsTorchIndexSelectPattern final
     // StableHLO gather clamps each start index into
     // [0, operand_dim - slice_size]. torch_index_select does not clamp, so
     // apply the gather bounds before rewriting. This pattern only matches
-    // slice_sizes[0] == 1, so the upper bound is operand.dim[0] - 1.
+    // slice_sizes[0] == 1, so the upper bound is max(operand.dim[0] - 1, 0).
+    // The dim-0 guard keeps an empty operand from producing an upper bound of
+    // -1. Clamp in a type wide enough for the i32 dimension size and the
+    // original index type, then convert the clamped indices back.
     Location loc = gather.getLoc();
     Type indexElemTy = startIndicesTy.getElementType();
-    auto scalarIndexTy = RankedTensorType::get({}, indexElemTy);
-    auto makeScalarConst = [&](int64_t value) -> Value {
+    auto indexIntTy = dyn_cast<IntegerType>(indexElemTy);
+    if (!indexIntTy) {
+      return rewriter.notifyMatchFailure(gather, "non-integer start_indices");
+    }
+    unsigned clampWidth = std::max(32u, indexIntTy.getWidth());
+    // Unsigned 32-bit indices can exceed the signed i32 range of
+    // get_dimension_size, so clamp those in i64.
+    if (indexIntTy.isUnsigned() && indexIntTy.getWidth() >= 32) {
+      clampWidth = std::max(clampWidth, 64u);
+    }
+    Type clampElemTy = rewriter.getIntegerType(clampWidth);
+    auto scalarClampTy = RankedTensorType::get({}, clampElemTy);
+    auto makeClampConst = [&](int64_t value) -> Value {
       return mlir::stablehlo::ConstantOp::create(
           rewriter, loc,
-          DenseElementsAttr::get(scalarIndexTy,
-                                 rewriter.getIntegerAttr(indexElemTy, value)));
+          DenseElementsAttr::get(scalarClampTy,
+                                 rewriter.getIntegerAttr(clampElemTy, value)));
+    };
+    auto convertTo = [&](Value value, Type elemTy) -> Value {
+      Type valueElemTy = cast<ShapedType>(value.getType()).getElementType();
+      if (valueElemTy == elemTy) {
+        return value;
+      }
+      auto resultTy = cast<ShapedType>(value.getType()).clone(elemTy);
+      return mlir::stablehlo::ConvertOp::create(rewriter, loc, resultTy, value);
     };
 
     Value dimSize = mlir::stablehlo::GetDimensionSizeOp::create(
         rewriter, loc, operand, rewriter.getI64IntegerAttr(0));
-    if (cast<ShapedType>(dimSize.getType()).getElementType() != indexElemTy) {
-      dimSize = mlir::stablehlo::ConvertOp::create(rewriter, loc, scalarIndexTy,
-                                                   dimSize);
-    }
-    Value maxIndex = mlir::stablehlo::SubtractOp::create(
-        rewriter, loc, dimSize, makeScalarConst(1));
-    Value minBound = makeScalarConst(0);
+    dimSize = convertTo(dimSize, clampElemTy);
+    Value maxIndex = mlir::stablehlo::SubtractOp::create(rewriter, loc, dimSize,
+                                                         makeClampConst(1));
+    maxIndex = mlir::stablehlo::MaxOp::create(rewriter, loc, maxIndex,
+                                              makeClampConst(0));
+    Value clampIndices = convertTo(startIndices, clampElemTy);
+    auto clampIndicesTy = cast<ShapedType>(clampIndices.getType());
+    Value minBound = makeClampConst(0);
     Value maxBound = maxIndex;
-    if (startIndicesTy.getRank() > 0) {
+    if (clampIndicesTy.getRank() > 0) {
       auto broadcastDims = rewriter.getDenseI64ArrayAttr({});
       minBound = mlir::stablehlo::BroadcastInDimOp::create(
-          rewriter, loc, startIndicesTy, minBound, broadcastDims);
+          rewriter, loc, clampIndicesTy, minBound, broadcastDims);
       maxBound = mlir::stablehlo::BroadcastInDimOp::create(
-          rewriter, loc, startIndicesTy, maxBound, broadcastDims);
+          rewriter, loc, clampIndicesTy, maxBound, broadcastDims);
     }
     Value clampedIndices = mlir::stablehlo::ClampOp::create(
-        rewriter, loc, startIndicesTy, minBound, startIndices, maxBound);
+        rewriter, loc, clampIndicesTy, minBound, clampIndices, maxBound);
+    clampedIndices = convertTo(clampedIndices, indexElemTy);
 
     auto torchIndexSelect = mlir::stablehlo::TorchIndexSelectOp::create(
         rewriter, loc,

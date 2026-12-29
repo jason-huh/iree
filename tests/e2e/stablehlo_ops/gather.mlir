@@ -58,6 +58,26 @@ func.func @via_torch_index_select_clamps_oob() {
   return
 }
 
+func.func @via_torch_index_select_dynamic_empty() {
+  %c0 = arith.constant 0 : index
+  %input = tensor.empty(%c0) : tensor<?xi32>
+  %start_indices = util.unfoldable_constant dense<[[0], [1], [-1], [5]]> : tensor<4x1xi32>
+  %res = "stablehlo.gather"(%input, %start_indices) {
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      index_vector_dim = 1,
+      offset_dims = [],
+      start_index_map = [0],
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  } : (tensor<?xi32>, tensor<4x1xi32>) -> tensor<4xi32>
+  // A runtime-empty operand has no valid index. The clamp upper bound is
+  // max(dim-1, 0) = 0, so the out-of-range reads do not use index -1.
+  check.expect_eq_const(%res, dense<0> : tensor<4xi32>) : tensor<4xi32>
+  return
+}
+
 
 func.func @general_but_just_index_select() {
   %operand = util.unfoldable_constant dense<[[
