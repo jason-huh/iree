@@ -39,7 +39,10 @@
 #include "iree/compiler/Dialect/Util/IR/UtilDialect.h"
 #include "llvm/Support/Debug.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Func/Transforms/FuncConversions.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Transforms.h"
@@ -384,13 +387,18 @@ static Value linearizeIndices(Value sourceValue, ValueRange indices,
 
   // Then try to see if the source op carries the dynamic dimensions itself.
   // If so we can still get the strides for dimensions to linearize.
+  // Block arguments have no defining op, so every cast below must tolerate a
+  // null `sourceOp`.
   Operation *sourceOp = sourceValue.getDefiningOp();
   SmallVector<Value> dims;
   dims.reserve(rank);
-  if (auto shapeAwareOp =
-          dyn_cast<IREE::Util::ShapeAwareOpInterface>(sourceOp)) {
-    dims = shapeAwareOp.buildResultValueShape(sourceValue, builder);
-  } else {
+  if (sourceOp) {
+    if (auto shapeAwareOp =
+            dyn_cast<IREE::Util::ShapeAwareOpInterface>(sourceOp)) {
+      dims = shapeAwareOp.buildResultValueShape(sourceValue, builder);
+    }
+  }
+  if (dims.empty()) {
     auto getDimValues = [&](MemRefType type, ValueRange dynamicDims) {
       auto shape = type.getShape();
       int dynamicDimIndex = 0;
@@ -404,19 +412,24 @@ static Value linearizeIndices(Value sourceValue, ValueRange indices,
       }
     };
 
-    if (auto allocOp = dyn_cast<memref::AllocOp>(sourceOp)) {
+    if (auto allocOp = dyn_cast_or_null<memref::AllocOp>(sourceOp)) {
       getDimValues(sourceType, allocOp.getDynamicSizes());
-    } else if (auto allocaOp = dyn_cast<memref::AllocaOp>(sourceOp)) {
+    } else if (auto allocaOp = dyn_cast_or_null<memref::AllocaOp>(sourceOp)) {
       getDimValues(sourceType, allocaOp.getDynamicSizes());
-    } else if (auto assumeOp = dyn_cast<memref::AssumeAlignmentOp>(sourceOp)) {
+    } else if (auto assumeOp =
+                   dyn_cast_or_null<memref::AssumeAlignmentOp>(sourceOp)) {
       return linearizeIndices(assumeOp.getMemref(), indices, loc, builder);
     } else {
-      if (sourceType.hasStaticShape()) {
-        for (int64_t dim : sourceType.getShape()) {
-          dims.push_back(arith::ConstantIndexOp::create(builder, loc, dim));
+      // Recover sizes from the memref value itself. This covers block
+      // arguments, loop-carried buffers, and other producers that do not
+      // expose dynamic sizes on the defining op.
+      for (int64_t i = 0; i < rank; ++i) {
+        if (sourceType.isDynamicDim(i)) {
+          dims.push_back(memref::DimOp::create(builder, loc, sourceValue, i));
+        } else {
+          dims.push_back(arith::ConstantIndexOp::create(
+              builder, loc, sourceType.getDimSize(i)));
         }
-      } else {
-        return nullptr;
       }
     }
   }
@@ -632,6 +645,64 @@ struct LinearizeTransferWriteIndices final
   }
 };
 
+/// Rewrites `memref.dim` on a memref that has been flattened to rank 1.
+/// Static dimensions become constants. A single dynamic dimension is recovered
+/// from the flattened size divided by the product of the static dimensions.
+struct FlattenDimOp final : OpConversionPattern<memref::DimOp> {
+  using Base::Base;
+
+  LogicalResult
+  matchAndRewrite(memref::DimOp dimOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto sourceType = dyn_cast<MemRefType>(dimOp.getSource().getType());
+    if (!sourceType || !sourceType.hasRank() || sourceType.getRank() <= 1) {
+      return rewriter.notifyMatchFailure(dimOp, "source is already rank <= 1");
+    }
+    if (!isRankZeroOrOneMemRef(adaptor.getSource().getType())) {
+      return rewriter.notifyMatchFailure(
+          dimOp, "expected converted memref of rank <= 1");
+    }
+
+    std::optional<int64_t> dimIndex = dimOp.getConstantIndex();
+    if (!dimIndex) {
+      return dimOp.emitOpError()
+             << "failed to flatten dynamic dimension index on ranked memref";
+    }
+
+    if (!sourceType.isDynamicDim(*dimIndex)) {
+      rewriter.replaceOpWithNewOp<arith::ConstantIndexOp>(
+          dimOp, sourceType.getDimSize(*dimIndex));
+      return success();
+    }
+
+    int64_t staticProduct = 1;
+    int64_t dynamicDims = 0;
+    for (int64_t i = 0, e = sourceType.getRank(); i < e; ++i) {
+      if (sourceType.isDynamicDim(i)) {
+        ++dynamicDims;
+      } else {
+        staticProduct *= sourceType.getDimSize(i);
+      }
+    }
+    if (dynamicDims != 1) {
+      return dimOp.emitOpError()
+             << "failed to recover dynamic dimension from flattened memref";
+    }
+
+    Location loc = dimOp.getLoc();
+    Value flatSize =
+        memref::DimOp::create(rewriter, loc, adaptor.getSource(), 0);
+    if (staticProduct == 1) {
+      rewriter.replaceOp(dimOp, flatSize);
+      return success();
+    }
+    Value divisor =
+        arith::ConstantIndexOp::create(rewriter, loc, staticProduct);
+    rewriter.replaceOpWithNewOp<arith::DivUIOp>(dimOp, flatSize, divisor);
+    return success();
+  }
+};
+
 /// Updates deallocations to the flattened allocation.
 struct FlattenDealloc final : OpConversionPattern<memref::DeallocOp> {
   using Base::Base;
@@ -766,8 +837,9 @@ struct RemoveDynamicCastOp final : OpRewritePattern<memref::CastOp> {
 struct FlattenMemRefSubspanPass final
     : impl::FlattenMemRefSubspanPassBase<FlattenMemRefSubspanPass> {
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<affine::AffineDialect, memref::MemRefDialect,
-                    scf::SCFDialect, IREE::Util::UtilDialect>();
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    func::FuncDialect, memref::MemRefDialect, scf::SCFDialect,
+                    IREE::Util::UtilDialect>();
   }
 
   void runOnOperation() override {
@@ -810,15 +882,21 @@ struct FlattenMemRefSubspanPass final
           // Fall back to the default conversion flow.
           return std::nullopt;
         });
-    flattenPatterns.add<
-        FlattenAlloc<memref::AllocaOp>, FlattenAlloc<memref::AllocOp>,
-        FlattenGlobal, FlattenGetGlobal, FlattenReinterpretCast,
-        LinearizeLoadIndices, LinearizeMMALoadIndices, LinearizeStoreIndices,
-        LinearizeMMAStoreIndices, LinearizeTransferReadIndices,
-        LinearizeTransferWriteIndices, FlattenDealloc, AdjustConversionCast,
-        FlattenSubView, FoldMemRefReshape<memref::CollapseShapeOp>,
-        FoldMemRefReshape<memref::ExpandShapeOp>>(internalTypeConverter,
-                                                  context);
+    flattenPatterns
+        .add<FlattenAlloc<memref::AllocaOp>, FlattenAlloc<memref::AllocOp>,
+             FlattenGlobal, FlattenGetGlobal, FlattenReinterpretCast,
+             LinearizeLoadIndices, LinearizeMMALoadIndices,
+             LinearizeStoreIndices, LinearizeMMAStoreIndices,
+             LinearizeTransferReadIndices, LinearizeTransferWriteIndices,
+             FlattenDimOp, FlattenDealloc, AdjustConversionCast, FlattenSubView,
+             FoldMemRefReshape<memref::CollapseShapeOp>,
+             FoldMemRefReshape<memref::ExpandShapeOp>>(internalTypeConverter,
+                                                       context);
+    populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(
+        flattenPatterns, internalTypeConverter);
+    populateCallOpTypeConversionPattern(flattenPatterns, internalTypeConverter);
+    populateReturnOpTypeConversionPattern(flattenPatterns,
+                                          internalTypeConverter);
 
     ConversionTarget target(*context);
     // This pass currently doesn't support alignment hints so always fold them.
@@ -846,8 +924,14 @@ struct FlattenMemRefSubspanPass final
       return isRankZeroOrOneMemRef(op.getType());
     });
     target.addDynamicallyLegalOp<memref::LoadOp>([](memref::LoadOp loadOp) {
-      return isRankZeroOrOneMemRef(loadOp.getMemRefType());
+      return isRankZeroOrOneMemRef(loadOp.getMemRefType()) &&
+             loadOp.getIndices().size() <= 1;
     });
+    target.addDynamicallyLegalOp<func::FuncOp>([&](func::FuncOp op) {
+      return internalTypeConverter.isSignatureLegal(op.getFunctionType());
+    });
+    target.addDynamicallyLegalOp<func::CallOp, func::ReturnOp>(
+        [&](Operation *op) { return internalTypeConverter.isLegal(op); });
     target.addDynamicallyLegalOp<memref::ReinterpretCastOp>(
         [](memref::ReinterpretCastOp castOp) {
           return isRankZeroOrOneMemRef(castOp.getSource().getType());
@@ -857,7 +941,8 @@ struct FlattenMemRefSubspanPass final
           return isRankZeroOrOneMemRef(loadOp.getSrcMemref().getType());
         });
     target.addDynamicallyLegalOp<memref::StoreOp>([](memref::StoreOp storeOp) {
-      return isRankZeroOrOneMemRef(storeOp.getMemRefType());
+      return isRankZeroOrOneMemRef(storeOp.getMemRefType()) &&
+             storeOp.getIndices().size() <= 1;
     });
     target.addDynamicallyLegalOp<gpu::SubgroupMmaStoreMatrixOp>(
         [](gpu::SubgroupMmaStoreMatrixOp storeOp) {
@@ -888,6 +973,9 @@ struct FlattenMemRefSubspanPass final
     });
     target.addDynamicallyLegalOp<memref::DeallocOp>([](memref::DeallocOp op) {
       return isRankZeroOrOneMemRef(op.getMemref().getType());
+    });
+    target.addDynamicallyLegalOp<memref::DimOp>([](memref::DimOp op) {
+      return isRankZeroOrOneMemRef(op.getSource().getType());
     });
 
     scf::populateSCFStructuralTypeConversionsAndLegality(

@@ -780,3 +780,40 @@ func.func @while_memref(%n: index) -> i32 {
 // SCF: memref.store %{{.*}}, %[[BUF]]{{.*}} : memref<6xi32>
 // SCF: scf.yield %{{.*}}, %[[BUF]] : index, memref<6xi32>
 // SCF: memref.load %[[RESULT]]#1{{.*}} : memref<6xi32>
+
+// -----
+
+func.func @store_block_arg_dynamic_row(%buf: memref<2x?xi32>, %v: i32) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  memref.store %v, %buf[%c1, %c0] : memref<2x?xi32>
+  return
+}
+// CHECK-LABEL: func.func @store_block_arg_dynamic_row
+// CHECK-SAME: (%[[BUF:.+]]: memref<?xi32>, %[[V:.+]]: i32)
+// CHECK: %[[C0:.+]] = arith.constant 0 : index
+// CHECK: %[[C2:.+]] = arith.constant 2 : index
+// CHECK: %[[SIZE:.+]] = memref.dim %[[BUF]], %[[C0]]
+// CHECK: %[[COLS:.+]] = arith.divui %[[SIZE]], %[[C2]]
+// CHECK: memref.store %[[V]], %[[BUF]][%[[COLS]]] : memref<?xi32>
+
+// -----
+
+func.func @store_carried_dynamic_row(%cols: index, %n: index) -> i32 {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %v = arith.constant 7 : i32
+  %a = memref.alloca(%cols) : memref<2x?xi32>
+  %result = scf.for %i = %c0 to %n step %c1 iter_args(%buf = %a) -> (memref<2x?xi32>) {
+    memref.store %v, %buf[%c1, %c0] : memref<2x?xi32>
+    scf.yield %buf : memref<2x?xi32>
+  }
+  %loaded = memref.load %result[%c1, %c0] : memref<2x?xi32>
+  return %loaded : i32
+}
+// CHECK-LABEL: func.func @store_carried_dynamic_row
+// CHECK: %[[ALLOCA:.+]] = memref.alloca(%{{.+}}) : memref<?xi32>
+// CHECK: scf.for
+// CHECK: %[[COLS:.+]] = arith.divui %{{.+}}, %{{.+}}
+// CHECK: memref.store %{{.+}}, %[[ALLOCA]][%[[COLS]]] : memref<?xi32>
+// CHECK: memref.load %[[ALLOCA]][%{{.+}}] : memref<?xi32>
