@@ -729,15 +729,15 @@ private:
                 DFX::Resolution::REQUIRED);
             getState() ^= parentUsage.getState();
           } else if (auto whileOp = dyn_cast<scf::WhileOp>(op->getParentOp())) {
+            // The after-region yield forwards operands back to the before-region
+            // arguments, which match the while operands. The while results are
+            // produced by scf.condition and may have a different signature, so
+            // they must not be indexed by the yield operand number.
             auto value =
                 Position::forValue(whileOp.getBefore().getArgument(operandIdx));
             auto &valueUsage = solver.getElementFor<ValueResourceUsage>(
                 *this, value, DFX::Resolution::REQUIRED);
             getState() ^= valueUsage.getState();
-            auto &parentUsage = solver.getElementFor<ValueResourceUsage>(
-                *this, Position::forValue(whileOp->getResult(operandIdx)),
-                DFX::Resolution::REQUIRED);
-            getState() ^= parentUsage.getState();
           } else if (auto forOp = dyn_cast<scf::ForOp>(op->getParentOp())) {
             auto value = Position::forValue(forOp.getRegionIterArg(operandIdx));
             auto &valueUsage = solver.getElementFor<ValueResourceUsage>(

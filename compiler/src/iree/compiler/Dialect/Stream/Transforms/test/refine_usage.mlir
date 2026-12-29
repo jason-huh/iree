@@ -329,6 +329,59 @@ util.func public @testWhileRecurse(%arg0 : !stream.resource<*>) -> !stream.resou
 
 // -----
 
+// scf.while allows the operand/before signature to differ from the
+// condition/after/result signature. Yield operands map to before-region
+// arguments, not to while results. Indexing results by the yield operand
+// number used to crash when the after region yielded more values than the
+// loop returned.
+
+// CHECK-LABEL: @whileDifferentSignatures
+util.func public @whileDifferentSignatures(%cond: i1, %value: !stream.resource<*>) -> !stream.resource<*> {
+  %false = arith.constant false
+  // CHECK: scf.while
+  %result = scf.while (%continue = %cond, %state = %value) : (i1, !stream.resource<*>) -> !stream.resource<*> {
+    // CHECK: scf.condition(%{{.+}}) %{{.+}} : !stream.resource<external>
+    scf.condition(%continue) %state : !stream.resource<*>
+  } do {
+  ^bb0(%state: !stream.resource<*>):
+    // CHECK: scf.yield %{{.+}}, %{{.+}} : i1, !stream.resource<external>
+    scf.yield %false, %state : i1, !stream.resource<*>
+  }
+  // CHECK: util.return %{{.+}} : !stream.resource<external>
+  util.return %result : !stream.resource<*>
+}
+
+// -----
+
+// Equal arity is not enough: the condition may forward resources in a
+// different order than the yield restores them. Usage must follow those
+// edges instead of joining yield operand i with while result i.
+
+// CHECK-LABEL: @whileSwappedResultsStayIndependent
+util.func public @whileSwappedResultsStayIndependent(%cond: i1) -> !stream.resource<*> {
+  %c4 = arith.constant 4 : index
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  // CHECK: %[[KEEP:.+]] = stream.async.splat %c1_i32 {{.*}} -> !stream.resource<external>
+  %keep = stream.async.splat %c1_i32 : i32 -> !stream.resource<*>{%c4}
+  // CHECK: %[[TMP:.+]] = stream.async.splat %c0_i32 {{.*}} -> !stream.resource<transient>
+  %tmp = stream.async.splat %c0_i32 : i32 -> !stream.resource<*>{%c4}
+  // CHECK: %[[WHILE:.+]]:2 = scf.while
+  // CHECK-SAME: -> (!stream.resource<transient>, !stream.resource<external>)
+  %result:2 = scf.while (%continue = %cond, %a = %keep, %b = %tmp) : (i1, !stream.resource<*>, !stream.resource<*>) -> (!stream.resource<*>, !stream.resource<*>) {
+    // CHECK: scf.condition(%{{.+}}) %{{.+}}, %{{.+}} : !stream.resource<transient>, !stream.resource<external>
+    scf.condition(%continue) %b, %a : !stream.resource<*>, !stream.resource<*>
+  } do {
+  ^bb0(%p: !stream.resource<*>, %q: !stream.resource<*>):
+    scf.yield %cond, %q, %p : i1, !stream.resource<*>, !stream.resource<*>
+  }
+  // Only the restored keep value escapes. The swapped temporary stays transient.
+  // CHECK: util.return %[[WHILE]]#1 : !stream.resource<external>
+  util.return %result#1 : !stream.resource<*>
+}
+
+// -----
+
 // Tests scf.for with iter_args. The loop body uses transient resources for
 // intermediate computation, with external input and output. Same-type transfer
 // at end (external->external) is preserved.
