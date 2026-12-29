@@ -153,16 +153,17 @@ util.func public @keepTiedUpdateAfterRead(
     // CHECK: stream.async.dispatch @ex::@produce
     %0 = stream.async.dispatch @ex::@produce(%a[%c0 to %c16 for %c16])
       : (!stream.resource<external>{%c16}) -> !stream.resource<external>{%c16}
-    // CHECK: stream.async.dispatch @ex::@read
+    // CHECK-NEXT: stream.async.dispatch @ex::@read
     %1 = stream.async.dispatch @ex::@read(%0[%c0 to %c16 for %c16])
       : (!stream.resource<external>{%c16}) -> !stream.resource<external>{%c4}
-    // CHECK: stream.async.concurrent
-    // CHECK: stream.async.update
-    // CHECK: stream.async.splat
+    // CHECK-NEXT: stream.async.concurrent
+    // CHECK-NEXT: stream.async.update
+    // CHECK-NEXT: stream.async.splat
     %2 = stream.async.update %b, %0[%c8 to %c16]
       : !stream.resource<external>{%c8} -> %0 as !stream.resource<external>{%c16}
     %3 = stream.async.splat %c1_i32
       : i32 -> !stream.resource<external>{%c4}
+    // CHECK-NEXT: stream.yield
     // CHECK: stream.yield
     stream.yield %1, %2, %3
       : !stream.resource<external>{%c4},
