@@ -249,3 +249,82 @@ func.func @nested_op_scalable_alloc_linalg_use(%arg0 : index) {
 // CHECK-UNBOUNDED-VSCALE-LABEL: func @nested_op_scalable_alloc_linalg_use(
 //       CHECK-UNBOUNDED-VSCALE: scf.for
 //       CHECK-UNBOUNDED-VSCALE:   memref.alloc
+
+// -----
+
+// Hoisting a heap allocation out of a non-entry block must keep the buffer
+// live until the function returns. Deallocating at the entry block terminator
+// would free it before the store in ^bb1.
+func.func @non_entry_bb_alloc_dealloc_at_return(%cond: i1) {
+  cf.cond_br %cond, ^bb1, ^bb2
+^bb1:
+  %alloc = memref.alloc() : memref<8xi8>
+  %c0 = arith.constant 0 : index
+  %c42 = arith.constant 42 : i8
+  memref.store %c42, %alloc[%c0] : memref<8xi8>
+  memref.dealloc %alloc : memref<8xi8>
+  cf.br ^bb2
+^bb2:
+  return
+}
+// CHECK-LABEL: func @non_entry_bb_alloc_dealloc_at_return
+//  CHECK-NEXT:   %[[ALLOC:.+]] = memref.alloc() : memref<8xi8>
+//  CHECK-NEXT:   cf.cond_br %{{.+}}, ^[[BB1:.+]], ^[[BB2:.+]]
+//  CHECK-NEXT: ^[[BB1]]:
+//       CHECK:   memref.store %{{.+}}, %[[ALLOC]]
+//       CHECK:   cf.br ^[[BB2]]
+//  CHECK-NEXT: ^[[BB2]]:
+//  CHECK-NEXT:   memref.dealloc %[[ALLOC]] : memref<8xi8>
+//  CHECK-NEXT:   return
+
+// -----
+
+#map = affine_map<(d0) -> (d0, 16)>
+func.func @non_entry_bb_dynamic_alloc_dealloc_at_return(%cond: i1, %n: index) {
+  cf.cond_br %cond, ^bb1, ^bb2
+^bb1:
+  %size = affine.min #map(%n)
+  %alloc = memref.alloc(%size) : memref<?xi32>
+  %c0 = arith.constant 0 : index
+  %c42 = arith.constant 42 : i32
+  memref.store %c42, %alloc[%c0] : memref<?xi32>
+  memref.dealloc %alloc : memref<?xi32>
+  cf.br ^bb2
+^bb2:
+  return
+}
+// CHECK-LABEL: func @non_entry_bb_dynamic_alloc_dealloc_at_return
+//  CHECK-NEXT:   %[[ALLOC:.+]] = memref.alloc() : memref<16xi32>
+//  CHECK-NEXT:   cf.cond_br %{{.+}}, ^[[BB1:.+]], ^[[BB2:.+]]
+//  CHECK-NEXT: ^[[BB1]]:
+//       CHECK:   memref.store
+//       CHECK:   cf.br ^[[BB2]]
+//  CHECK-NEXT: ^[[BB2]]:
+//  CHECK-NEXT:   memref.dealloc %[[ALLOC]] : memref<16xi32>
+//  CHECK-NEXT:   return
+
+// -----
+
+// Each return path must free the hoisted allocation.
+func.func @non_entry_bb_alloc_dealloc_at_each_return(%cond: i1) {
+  cf.cond_br %cond, ^bb1, ^bb2
+^bb1:
+  %alloc = memref.alloc() : memref<8xi8>
+  %c0 = arith.constant 0 : index
+  %c42 = arith.constant 42 : i8
+  memref.store %c42, %alloc[%c0] : memref<8xi8>
+  memref.dealloc %alloc : memref<8xi8>
+  return
+^bb2:
+  return
+}
+// CHECK-LABEL: func @non_entry_bb_alloc_dealloc_at_each_return
+//  CHECK-NEXT:   %[[ALLOC:.+]] = memref.alloc() : memref<8xi8>
+//  CHECK-NEXT:   cf.cond_br %{{.+}}, ^[[BB1:.+]], ^[[BB2:.+]]
+//  CHECK-NEXT: ^[[BB1]]:
+//       CHECK:   memref.store %{{.+}}, %[[ALLOC]]
+//       CHECK:   memref.dealloc %[[ALLOC]] : memref<8xi8>
+//  CHECK-NEXT:   return
+//  CHECK-NEXT: ^[[BB2]]:
+//  CHECK-NEXT:   memref.dealloc %[[ALLOC]] : memref<8xi8>
+//  CHECK-NEXT:   return

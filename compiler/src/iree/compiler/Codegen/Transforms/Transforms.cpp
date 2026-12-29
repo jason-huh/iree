@@ -51,6 +51,26 @@
 
 namespace mlir::iree_compiler {
 
+// Place `memref.dealloc` immediately before every return from `funcOp`.
+// Hoisting an allocation into the entry block extends its lifetime to the
+// whole function, so freeing it at the entry block terminator is only valid
+// when that terminator is itself a return. After SCF-to-CF lowering, or in
+// any multi-block function, the entry terminator is a branch and a dealloc
+// there would free the buffer before later blocks use it.
+static void insertDeallocBeforeReturns(OpBuilder &builder, Location loc,
+                                       mlir::FunctionOpInterface funcOp,
+                                       Value allocation) {
+  for (Block &block : funcOp.getFunctionBody()) {
+    Operation *terminator = block.getTerminator();
+    if (!terminator || !terminator->hasTrait<OpTrait::ReturnLike>()) {
+      continue;
+    }
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPoint(terminator);
+    memref::DeallocOp::create(builder, loc, allocation);
+  }
+}
+
 static bool sliceFilter(Operation *op, ValueRange nonIndexComputationOperands,
                         Operation *baseOp) {
   for (auto val : nonIndexComputationOperands) {
@@ -143,9 +163,7 @@ std::optional<Value> hoistOneStaticallyBoundAllocation(
     Value allocation =
         AllocLikeOpType::create(builder, loc, allocLikeType, alignmentAttr);
     if (std::is_same<AllocLikeOpType, memref::AllocOp>::value) {
-      builder.setInsertionPoint(
-          funcOp.getFunctionBody().front().getTerminator());
-      memref::DeallocOp::create(builder, loc, allocation);
+      insertDeallocBeforeReturns(builder, loc, funcOp, allocation);
     }
     return allocation;
   }
@@ -248,8 +266,7 @@ std::optional<Value> hoistOneStaticallyBoundAllocation(
   }
 
   if (std::is_same<AllocLikeOpType, memref::AllocOp>::value) {
-    builder.setInsertionPoint(funcOp.getFunctionBody().front().getTerminator());
-    memref::DeallocOp::create(builder, loc, allocation);
+    insertDeallocBeforeReturns(builder, loc, funcOp, allocation);
   }
 
   return subviewOp;
