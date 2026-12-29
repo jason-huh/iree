@@ -1000,3 +1000,50 @@ util.func public @dont_clone_gather_read_by_extract(%src: tensor<900x10xf32>, %i
 //       CHECK:     tensor.extract %[[GATHER_DISPATCH]]
 //       CHECK:     flow.return
 //       CHECK:   util.return %[[DISPATCH]]
+
+// -----
+
+// Mixed uses: a DPS consumer can still clone the gather, but a second
+// consumer that reads the same gather through tensor.extract must not.
+util.func public @clone_gather_mixed_dps_and_extract(%src: tensor<16x4xf32>, %idx: tensor<8xi64>, %col: tensor<8xi64>) -> (tensor<8x4xf32>, tensor<8xf32>) {
+  %e = tensor.empty() : tensor<8x4xf32>
+  %g = iree_linalg_ext.gather dimension_map = [0]
+      ins(%src, %idx : tensor<16x4xf32>, tensor<8xi64>)
+      outs(%e : tensor<8x4xf32>) -> tensor<8x4xf32>
+  %dps = flow.dispatch.region -> (tensor<8x4xf32>) {
+    %o = tensor.empty() : tensor<8x4xf32>
+    %r = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>],
+                         iterator_types = ["parallel", "parallel"]}
+        ins(%g : tensor<8x4xf32>) outs(%o : tensor<8x4xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %n = arith.negf %in : f32
+      linalg.yield %n : f32
+    } -> tensor<8x4xf32>
+    flow.return %r : tensor<8x4xf32>
+  }
+  %extract = flow.dispatch.region -> (tensor<8xf32>) {
+    %o = tensor.empty() : tensor<8xf32>
+    %r = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
+                         iterator_types = ["parallel"]}
+        ins(%col : tensor<8xi64>) outs(%o : tensor<8xf32>) {
+    ^bb0(%c: i64, %out: f32):
+      %i = linalg.index 0 : index
+      %j = arith.index_cast %c : i64 to index
+      %v = tensor.extract %g[%i, %j] : tensor<8x4xf32>
+      linalg.yield %v : f32
+    } -> tensor<8xf32>
+    flow.return %r : tensor<8xf32>
+  }
+  util.return %dps, %extract : tensor<8x4xf32>, tensor<8xf32>
+}
+// CHECK-LABEL: util.func public @clone_gather_mixed_dps_and_extract
+//       CHECK:   %[[GATHER_DISPATCH:.+]] = flow.dispatch.region
+//       CHECK:     iree_linalg_ext.gather
+//       CHECK:   %[[DPS:.+]] = flow.dispatch.region
+//       CHECK:     iree_linalg_ext.gather
+//       CHECK:     linalg.generic
+//       CHECK:   %[[EXTRACT:.+]] = flow.dispatch.region
+//   CHECK-NOT:     iree_linalg_ext.gather
+//       CHECK:     tensor.extract %[[GATHER_DISPATCH]]
+//       CHECK:   util.return %[[DPS]], %[[EXTRACT]]
+
