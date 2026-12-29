@@ -40,7 +40,8 @@ namespace {
 struct WavePartitionBuilder {
   explicit WavePartitionBuilder(Block *parentBlock, size_t ordinal,
                                 Partition *partition, IRMapping &parentMapping,
-                                MLIRContext *context)
+                                MLIRContext *context,
+                                ArrayRef<Operation *> precedingOps)
       : ordinal(ordinal), partition(partition), builder(context) {
     // Fuse the location of all ops we'll be putting in the partition.
     SmallVector<Location> locs;
@@ -50,21 +51,25 @@ struct WavePartitionBuilder {
     auto fusedLoc = FusedLoc::get(context, locs);
 
     // Find the insertion point in the parent block.
-    // This is at the last op defining an input as all inputs must be available.
+    // Inputs must already be available, and the region must also stay after
+    // every op from an earlier partition. Tied writes are not SSA uses of
+    // earlier readers of the same resource, so inserting only after input
+    // definitions can move a write before a read that still needs the old
+    // contents.
     Operation *insertionPt = nullptr;
+    auto considerInsertionOp = [&](Operation *op) {
+      if (!op || op->getBlock() != parentBlock) {
+        return;
+      }
+      if (!insertionPt || insertionPt->isBeforeInBlock(op)) {
+        insertionPt = op;
+      }
+    };
     for (auto in : partition->ins) {
-      auto *definingOp = in.getDefiningOp();
-      if (!definingOp) {
-        continue;
-      }
-      if (definingOp->getBlock() != parentBlock) {
-        continue;
-      }
-      if (!insertionPt) {
-        insertionPt = definingOp; // first defining op
-      } else if (insertionPt->isBeforeInBlock(definingOp)) {
-        insertionPt = definingOp; // moving insertion point down
-      }
+      considerInsertionOp(in.getDefiningOp());
+    }
+    for (auto *op : precedingOps) {
+      considerInsertionOp(op);
     }
     OpBuilder parentBuilder(context);
     if (insertionPt) {
@@ -225,13 +230,15 @@ struct ScheduleConcurrencyPass
     IRMapping mapping;
     SmallVector<WavePartitionBuilder> partitionBuilders;
     partitionBuilders.reserve(waveSet.size());
+    SmallVector<Operation *> precedingOps;
     for (auto partition : llvm::enumerate(waveSet.partitions)) {
-      if (partition.value().ops.size() == 1) {
-        continue;
+      if (partition.value().ops.size() != 1) {
+        partitionBuilders.push_back(
+            WavePartitionBuilder(block, partition.index(), &partition.value(),
+                                 mapping, &getContext(), precedingOps));
       }
-      partitionBuilders.push_back(WavePartitionBuilder(block, partition.index(),
-                                                       &partition.value(),
-                                                       mapping, &getContext()));
+      precedingOps.append(partition.value().ops.begin(),
+                          partition.value().ops.end());
     }
 
     // Walk over each op in the original block and find those that need to be
