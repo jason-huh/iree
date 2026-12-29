@@ -1,5 +1,5 @@
-// RUN: iree-opt --split-input-file --pass-pipeline="builtin.module(func.func(iree-codegen-hoist-statically-bound-allocations{vscale-min=1 vscale-max=16}))" %s | FileCheck %s
-// RUN: iree-opt --split-input-file --pass-pipeline="builtin.module(func.func(iree-codegen-hoist-statically-bound-allocations{vscale-max=0}))" %s | FileCheck %s --check-prefix=CHECK-UNBOUNDED-VSCALE
+// RUN: iree-opt --split-input-file --pass-pipeline="builtin.module(func.func(iree-codegen-hoist-statically-bound-allocations{vscale-min=1 vscale-max=16}),util.func(iree-codegen-hoist-statically-bound-allocations{vscale-min=1 vscale-max=16}))" %s | FileCheck %s
+// RUN: iree-opt --split-input-file --pass-pipeline="builtin.module(func.func(iree-codegen-hoist-statically-bound-allocations{vscale-max=0}),util.func(iree-codegen-hoist-statically-bound-allocations{vscale-max=0}))" %s | FileCheck %s --check-prefix=CHECK-UNBOUNDED-VSCALE
 
 // Note: Scalable allocations are not hoisted if vscale is unbounded.
 
@@ -328,3 +328,102 @@ func.func @non_entry_bb_alloc_dealloc_at_each_return(%cond: i1) {
 //  CHECK-NEXT: ^[[BB2]]:
 //  CHECK-NEXT:   memref.dealloc %[[ALLOC]] : memref<8xi8>
 //  CHECK-NEXT:   return
+
+// -----
+
+// A returned allocation must stay live after the function exits.
+func.func @non_entry_bb_returned_alloc(%cond: i1) -> memref<8xi8> {
+  cf.cond_br %cond, ^bb1, ^bb2
+^bb1:
+  %alloc = memref.alloc() : memref<8xi8>
+  cf.br ^bb3(%alloc : memref<8xi8>)
+^bb2:
+  %alloc2 = memref.alloc() : memref<8xi8>
+  cf.br ^bb3(%alloc2 : memref<8xi8>)
+^bb3(%r: memref<8xi8>):
+  return %r : memref<8xi8>
+}
+// CHECK-LABEL: func @non_entry_bb_returned_alloc
+//   CHECK-NOT:   memref.dealloc
+//       CHECK:   return %{{.+}} : memref<8xi8>
+
+// -----
+
+util.func public @non_entry_bb_returned_alloc_util(%cond: i1) -> memref<8xi8> {
+  cf.cond_br %cond, ^bb1, ^bb2
+^bb1:
+  %alloc = memref.alloc() : memref<8xi8>
+  cf.br ^bb3(%alloc : memref<8xi8>)
+^bb2:
+  %alloc2 = memref.alloc() : memref<8xi8>
+  cf.br ^bb3(%alloc2 : memref<8xi8>)
+^bb3(%r: memref<8xi8>):
+  util.return %r : memref<8xi8>
+}
+// CHECK-LABEL: util.func public @non_entry_bb_returned_alloc_util
+//   CHECK-NOT:   memref.dealloc
+//       CHECK:   util.return %{{.+}} : memref<8xi8>
+
+// -----
+
+// Hoisting an allocation out of a CF loop must free it at the loop exit.
+func.func @cf_loop_alloc_dealloc_at_return(%n: index) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c42 = arith.constant 42 : i32
+  cf.br ^header(%c0 : index)
+^header(%iv: index):
+  %cond = arith.cmpi slt, %iv, %n : index
+  cf.cond_br %cond, ^body, ^exit
+^body:
+  %alloc = memref.alloc() : memref<4xi32>
+  memref.store %c42, %alloc[%c0] : memref<4xi32>
+  memref.dealloc %alloc : memref<4xi32>
+  %next = arith.addi %iv, %c1 : index
+  cf.br ^header(%next : index)
+^exit:
+  return
+}
+// CHECK-LABEL: func @cf_loop_alloc_dealloc_at_return
+//  CHECK-NEXT:   %[[ALLOC:.+]] = memref.alloc() : memref<4xi32>
+//       CHECK:   memref.store %{{.+}}, %[[ALLOC]]
+//       CHECK:   memref.dealloc %[[ALLOC]] : memref<4xi32>
+//  CHECK-NEXT:   return
+
+// -----
+
+// Nested branches with several returns must free the hoisted allocation on
+// every exit path.
+func.func @nested_branch_alloc_dealloc_at_each_return(%c0: i1, %c1: i1) -> i32 {
+  %z = arith.constant 0 : i32
+  %cidx = arith.constant 0 : index
+  %c42 = arith.constant 42 : i32
+  cf.cond_br %c0, ^outer_t, ^outer_f
+^outer_t:
+  cf.cond_br %c1, ^inner_t, ^inner_f
+^inner_t:
+  %alloc = memref.alloc() : memref<4xi32>
+  memref.store %c42, %alloc[%cidx] : memref<4xi32>
+  %v = memref.load %alloc[%cidx] : memref<4xi32>
+  memref.dealloc %alloc : memref<4xi32>
+  return %v : i32
+^inner_f:
+  return %z : i32
+^outer_f:
+  return %z : i32
+}
+// CHECK-LABEL: func @nested_branch_alloc_dealloc_at_each_return
+//  CHECK-NEXT:   %[[ALLOC:.+]] = memref.alloc() : memref<4xi32>
+//       CHECK:   cf.cond_br %{{.+}}, ^[[OUTER_T:.+]], ^[[OUTER_F:.+]]
+//       CHECK: ^[[OUTER_T]]:
+//       CHECK:   cf.cond_br %{{.+}}, ^[[INNER_T:.+]], ^[[INNER_F:.+]]
+//       CHECK: ^[[INNER_T]]:
+//       CHECK:   memref.dealloc %[[ALLOC]] : memref<4xi32>
+//  CHECK-NEXT:   return
+//       CHECK: ^[[INNER_F]]:
+//  CHECK-NEXT:   memref.dealloc %[[ALLOC]] : memref<4xi32>
+//  CHECK-NEXT:   return
+//       CHECK: ^[[OUTER_F]]:
+//  CHECK-NEXT:   memref.dealloc %[[ALLOC]] : memref<4xi32>
+//  CHECK-NEXT:   return
+

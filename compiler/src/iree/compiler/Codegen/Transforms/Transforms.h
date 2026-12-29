@@ -55,7 +55,8 @@ std::optional<Value> hoistOneStaticallyBoundAllocation(
     mlir::FunctionOpInterface funcOp, OpBuilder &builder, Location loc,
     MemRefType allocaType, ValueRange dynamicSizes,
     std::optional<uint64_t> alignment,
-    std::optional<vector::VscaleRange> vscaleRange = std::nullopt);
+    std::optional<vector::VscaleRange> vscaleRange = std::nullopt,
+    Value originalAllocation = {});
 
 /// Hoists `allocaOp` to the entry block of the function if the size is
 /// statically bounded. For a static allocation, it returns an allocation

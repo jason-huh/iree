@@ -41,15 +41,66 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpDefinition.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Interfaces/IndexingMapOpInterface.h"
 #include "mlir/Interfaces/TilingInterface.h"
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
 
 #define DEBUG_TYPE "iree-codegen-transforms"
 
 namespace mlir::iree_compiler {
+
+// Return true if `allocation`, or an alias of it, is returned from the
+// function. Aliases include view-like results, values forwarded through
+// branches, and values yielded from region-branch ops such as `scf.if`.
+static bool allocationEscapesThroughReturn(Value allocation) {
+  SmallVector<Value> worklist{allocation};
+  llvm::DenseSet<Value> seen;
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    if (!seen.insert(value).second) {
+      continue;
+    }
+    for (Operation *user : value.getUsers()) {
+      if (user->hasTrait<OpTrait::ReturnLike>()) {
+        return true;
+      }
+      if (auto viewOp = dyn_cast<ViewLikeOpInterface>(user)) {
+        llvm::append_range(worklist, viewOp->getResults());
+        continue;
+      }
+      if (auto branchOp = dyn_cast<BranchOpInterface>(user)) {
+        for (unsigned succ = 0, e = branchOp->getNumSuccessors(); succ < e;
+             ++succ) {
+          SuccessorOperands operands = branchOp.getSuccessorOperands(succ);
+          Block *dest = branchOp->getSuccessor(succ);
+          for (unsigned i = 0, n = operands.size(); i < n; ++i) {
+            if (operands[i] == value) {
+              worklist.push_back(dest->getArgument(i));
+            }
+          }
+        }
+        continue;
+      }
+      if (isa<RegionBranchTerminatorOpInterface>(user)) {
+        Operation *parentOp = user->getParentOp();
+        for (OpOperand &operand : user->getOpOperands()) {
+          if (operand.get() != value) {
+            continue;
+          }
+          unsigned resultIndex = operand.getOperandNumber();
+          if (resultIndex < parentOp->getNumResults()) {
+            worklist.push_back(parentOp->getResult(resultIndex));
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
 
 // Place `memref.dealloc` immediately before every return from `funcOp`.
 // Hoisting an allocation into the entry block extends its lifetime to the
@@ -57,9 +108,16 @@ namespace mlir::iree_compiler {
 // when that terminator is itself a return. After SCF-to-CF lowering, or in
 // any multi-block function, the entry terminator is a branch and a dealloc
 // there would free the buffer before later blocks use it.
+//
+// Allocations that escape through `return` or `util.return` stay live after
+// the function exits, so they must not be deallocated here.
 static void insertDeallocBeforeReturns(OpBuilder &builder, Location loc,
                                        mlir::FunctionOpInterface funcOp,
-                                       Value allocation) {
+                                       Value allocation,
+                                       Value originalAllocation) {
+  if (allocationEscapesThroughReturn(originalAllocation)) {
+    return;
+  }
   for (Block &block : funcOp.getFunctionBody()) {
     Operation *terminator = block.getTerminator();
     if (!terminator || !terminator->hasTrait<OpTrait::ReturnLike>()) {
@@ -152,7 +210,7 @@ std::optional<Value> hoistOneStaticallyBoundAllocation(
     mlir::FunctionOpInterface funcOp, OpBuilder &builder, Location loc,
     MemRefType allocLikeType, ValueRange dynamicSizes,
     std::optional<uint64_t> alignment,
-    std::optional<vector::VscaleRange> vscaleRange) {
+    std::optional<vector::VscaleRange> vscaleRange, Value originalAllocation) {
   IntegerAttr alignmentAttr =
       alignment ? builder.getI64IntegerAttr(alignment.value()) : nullptr;
   // For static case just create a new allocation in the entry block of the same
@@ -163,7 +221,9 @@ std::optional<Value> hoistOneStaticallyBoundAllocation(
     Value allocation =
         AllocLikeOpType::create(builder, loc, allocLikeType, alignmentAttr);
     if (std::is_same<AllocLikeOpType, memref::AllocOp>::value) {
-      insertDeallocBeforeReturns(builder, loc, funcOp, allocation);
+      insertDeallocBeforeReturns(builder, loc, funcOp, allocation,
+                                 originalAllocation ? originalAllocation
+                                                    : allocation);
     }
     return allocation;
   }
@@ -266,7 +326,9 @@ std::optional<Value> hoistOneStaticallyBoundAllocation(
   }
 
   if (std::is_same<AllocLikeOpType, memref::AllocOp>::value) {
-    insertDeallocBeforeReturns(builder, loc, funcOp, allocation);
+    insertDeallocBeforeReturns(builder, loc, funcOp, allocation,
+                               originalAllocation ? originalAllocation
+                                                  : allocation);
   }
 
   return subviewOp;
@@ -281,7 +343,8 @@ std::optional<Value> hoistOneStaticallyBoundAllocation(
   builder.setInsertionPoint(allocLikeOp);
   return hoistOneStaticallyBoundAllocation<AllocLikeOpType>(
       funcOp, builder, allocLikeOp.getLoc(), allocLikeOp.getType(),
-      allocLikeOp.getDynamicSizes(), allocLikeOp.getAlignment(), vscaleRange);
+      allocLikeOp.getDynamicSizes(), allocLikeOp.getAlignment(), vscaleRange,
+      allocLikeOp.getResult());
 }
 
 /// Some uses of a AllocLike can be replaced with a `memref.subview`
@@ -359,13 +422,13 @@ hoistOneStaticallyBoundAllocation<memref::AllocOp>(
     mlir::FunctionOpInterface funcOp, OpBuilder &builder, Location loc,
     MemRefType allocLikeType, ValueRange dynamicSizes,
     std::optional<uint64_t> alignment,
-    std::optional<vector::VscaleRange> vscaleRange);
+    std::optional<vector::VscaleRange> vscaleRange, Value originalAllocation);
 template std::optional<Value>
 hoistOneStaticallyBoundAllocation<memref::AllocaOp>(
     mlir::FunctionOpInterface funcOp, OpBuilder &builder, Location loc,
     MemRefType allocLikeType, ValueRange dynamicSizes,
     std::optional<uint64_t> alignment,
-    std::optional<vector::VscaleRange> vscaleRange);
+    std::optional<vector::VscaleRange> vscaleRange, Value originalAllocation);
 template std::optional<Value>
 hoistOneStaticallyBoundAllocation<memref::AllocOp>(
     mlir::FunctionOpInterface funcOp, OpBuilder &builder,
