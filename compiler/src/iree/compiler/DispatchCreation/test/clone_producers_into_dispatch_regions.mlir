@@ -966,3 +966,37 @@ util.func public @dont_clone_gather_like(%arg0: tensor<4x1x4xi64>, %arg1: tensor
 //       CHECK:      %[[ATTENTION:.+]] = iree_linalg_ext.attention
 //       CHECK:        ins({{.*}}, %[[DISPATCHK]], %[[DISPATCHV]]
 //       CHECK:      flow.return %[[ATTENTION]]
+
+// -----
+
+// A gather read only through tensor.extract cannot be fused as a producer.
+// Keep it in its own dispatch so the consumer can be tiled on its own.
+util.func public @dont_clone_gather_read_by_extract(%src: tensor<900x10xf32>, %idx: tensor<300xi64>, %col: tensor<300xi64>) -> tensor<300xf32> {
+  %e = tensor.empty() : tensor<300x10xf32>
+  %g = iree_linalg_ext.gather dimension_map = [0]
+      ins(%src, %idx : tensor<900x10xf32>, tensor<300xi64>)
+      outs(%e : tensor<300x10xf32>) -> tensor<300x10xf32>
+  %dispatch = flow.dispatch.region -> (tensor<300xf32>) {
+    %o = tensor.empty() : tensor<300xf32>
+    %r = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
+                         iterator_types = ["parallel"]}
+        ins(%col : tensor<300xi64>) outs(%o : tensor<300xf32>) {
+    ^bb0(%c: i64, %out: f32):
+      %i = linalg.index 0 : index
+      %j = arith.index_cast %c : i64 to index
+      %v = tensor.extract %g[%i, %j] : tensor<300x10xf32>
+      %n = arith.negf %v : f32
+      linalg.yield %n : f32
+    } -> tensor<300xf32>
+    flow.return %r : tensor<300xf32>
+  }
+  util.return %dispatch : tensor<300xf32>
+}
+// CHECK-LABEL: util.func public @dont_clone_gather_read_by_extract
+//       CHECK:   %[[GATHER_DISPATCH:.+]] = flow.dispatch.region
+//       CHECK:     iree_linalg_ext.gather
+//       CHECK:   %[[DISPATCH:.+]] = flow.dispatch.region
+//   CHECK-NOT:     iree_linalg_ext.gather
+//       CHECK:     tensor.extract %[[GATHER_DISPATCH]]
+//       CHECK:     flow.return
+//       CHECK:   util.return %[[DISPATCH]]

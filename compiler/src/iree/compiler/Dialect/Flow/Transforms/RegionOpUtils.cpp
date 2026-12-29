@@ -1045,6 +1045,15 @@ hasUnfusableUseInDispatch(Value v, Operation *dispatchOp,
         insertSlice && use.get() == insertSlice.getDest()) {
       return true;
     }
+
+    // tensor.extract of a gather result is not a producer-fusion edge.
+    // Cloning the gather into that dispatch makes it the tiling root, the
+    // consumer stays outside the workgroup loop, and CPU codegen fails
+    // distribution verification.
+    if (isa<tensor::ExtractOp>(user) &&
+        isa_and_nonnull<IREE::LinalgExt::GatherOp>(v.getDefiningOp())) {
+      return true;
+    }
   }
   return false;
 }
