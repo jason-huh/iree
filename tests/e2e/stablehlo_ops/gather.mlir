@@ -40,6 +40,24 @@ func.func @via_torch_index_select() {
   return
 }
 
+func.func @via_torch_index_select_clamps_oob() {
+  %input = util.unfoldable_constant dense<[10, 20, 30]> : tensor<3xi32>
+  %start_indices = util.unfoldable_constant dense<[[1], [2], [3], [4], [1000], [-5]]> : tensor<6x1xi32>
+  %res = "stablehlo.gather"(%input, %start_indices) {
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      index_vector_dim = 1,
+      offset_dims = [],
+      start_index_map = [0],
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  } : (tensor<3xi32>, tensor<6x1xi32>) -> tensor<6xi32>
+  // Out-of-range indices clamp to [0, 2]: 3,4,1000 -> 2 and -5 -> 0.
+  check.expect_eq_const(%res, dense<[20, 30, 30, 30, 30, 10]> : tensor<6xi32>) : tensor<6xi32>
+  return
+}
+
 
 func.func @general_but_just_index_select() {
   %operand = util.unfoldable_constant dense<[[

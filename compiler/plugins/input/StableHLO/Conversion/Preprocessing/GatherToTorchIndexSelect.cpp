@@ -8,6 +8,8 @@
 
 #include "compiler/plugins/input/StableHLO/Conversion/Preprocessing/Passes.h"
 #include "compiler/plugins/input/StableHLO/Conversion/Preprocessing/Rewriters.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -106,10 +108,44 @@ struct GatherIsTorchIndexSelectPattern final
       return rewriter.notifyMatchFailure(gather, "collapsed_slice_dims != [0]");
     }
 
+    // StableHLO gather clamps each start index into
+    // [0, operand_dim - slice_size]. torch_index_select does not clamp, so
+    // apply the gather bounds before rewriting. This pattern only matches
+    // slice_sizes[0] == 1, so the upper bound is operand.dim[0] - 1.
+    Location loc = gather.getLoc();
+    Type indexElemTy = startIndicesTy.getElementType();
+    auto scalarIndexTy = RankedTensorType::get({}, indexElemTy);
+    auto makeScalarConst = [&](int64_t value) -> Value {
+      return mlir::stablehlo::ConstantOp::create(
+          rewriter, loc,
+          DenseElementsAttr::get(scalarIndexTy,
+                                 rewriter.getIntegerAttr(indexElemTy, value)));
+    };
+
+    Value dimSize = mlir::stablehlo::GetDimensionSizeOp::create(
+        rewriter, loc, operand, rewriter.getI64IntegerAttr(0));
+    if (cast<ShapedType>(dimSize.getType()).getElementType() != indexElemTy) {
+      dimSize = mlir::stablehlo::ConvertOp::create(rewriter, loc, scalarIndexTy,
+                                                   dimSize);
+    }
+    Value maxIndex = mlir::stablehlo::SubtractOp::create(
+        rewriter, loc, dimSize, makeScalarConst(1));
+    Value minBound = makeScalarConst(0);
+    Value maxBound = maxIndex;
+    if (startIndicesTy.getRank() > 0) {
+      auto broadcastDims = rewriter.getDenseI64ArrayAttr({});
+      minBound = mlir::stablehlo::BroadcastInDimOp::create(
+          rewriter, loc, startIndicesTy, minBound, broadcastDims);
+      maxBound = mlir::stablehlo::BroadcastInDimOp::create(
+          rewriter, loc, startIndicesTy, maxBound, broadcastDims);
+    }
+    Value clampedIndices = mlir::stablehlo::ClampOp::create(
+        rewriter, loc, startIndicesTy, minBound, startIndices, maxBound);
+
     auto torchIndexSelect = mlir::stablehlo::TorchIndexSelectOp::create(
-        rewriter, gather.getLoc(),
+        rewriter, loc,
         RankedTensorType::get(indexSelectShape, operandTy.getElementType()),
-        operand, gather.getStartIndices(), rewriter.getI64IntegerAttr(0),
+        operand, clampedIndices, rewriter.getI64IntegerAttr(0),
         rewriter.getI64IntegerAttr(0));
 
     rewriter.replaceOpWithNewOp<mlir::stablehlo::ReshapeOp>(
