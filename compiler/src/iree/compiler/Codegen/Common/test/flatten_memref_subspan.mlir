@@ -908,3 +908,13 @@ func.func @subview_padded_span(%buf: memref<4x8xi32, strided<[16, 1]>>, %v: i32)
 // CHECK-SAME: (%[[BUF:.+]]: memref<56xi32>, %[[V:.+]]: i32)
 // CHECK: %[[C33:.+]] = arith.constant 33 : index
 // CHECK: memref.store %[[V]], %[[BUF]][%[[C33]]] : memref<56xi32>
+
+// -----
+
+func.func @empty_subview_span(%buf: memref<4x8xi32, strided<[16, 1]>>) -> memref<0x2xi32, strided<[16, 1], offset: 16>> {
+  %sv = memref.subview %buf[1, 0][0, 2][1, 1] : memref<4x8xi32, strided<[16, 1]>> to memref<0x2xi32, strided<[16, 1], offset: 16>>
+  return %sv : memref<0x2xi32, strided<[16, 1], offset: 16>>
+}
+// CHECK-LABEL: func.func @empty_subview_span
+// CHECK: memref.subview %{{.+}}[16] [0] [1] : memref<56xi32> to memref<0xi32, strided<[1], offset: 16>>
+// CHECK-NOT: -14

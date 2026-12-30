@@ -397,11 +397,27 @@ static Value createStaticStrideSpanValue(MemRefType type,
     return nullptr;
   }
 
+  // 1 + sum (size_i - 1) * stride_i is the span only when every size is at
+  // least 1. A zero size makes the view empty, and the span is 0. Without
+  // that case, size [0, 2] with strides [16, 1] becomes -14.
   AffineExpr spanExpr = builder.getAffineConstantExpr(1);
   for (auto [index, stride] : llvm::enumerate(strides)) {
     spanExpr = spanExpr + (builder.getAffineSymbolExpr(index) - 1) * stride;
   }
-  return affine::makeComposedAffineApply(builder, loc, spanExpr, sizes);
+  Value span = affine::makeComposedAffineApply(builder, loc, spanExpr, sizes);
+  Value zero = arith::ConstantIndexOp::create(builder, loc, 0);
+  Value empty;
+  for (OpFoldResult size : sizes) {
+    Value sizeValue = getValueOrCreateConstantIndexOp(builder, loc, size);
+    Value isZero = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
+                                         sizeValue, zero);
+    empty = empty ? arith::OrIOp::create(builder, loc, empty, isZero).getResult()
+                  : isZero;
+  }
+  if (!empty) {
+    return span;
+  }
+  return arith::SelectOp::create(builder, loc, empty, zero, span);
 }
 
 /// Generates IR to perform index linearization with the given `indices`
