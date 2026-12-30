@@ -817,3 +817,31 @@ func.func @store_carried_dynamic_row(%cols: index, %n: index) -> i32 {
 // CHECK: %[[COLS:.+]] = arith.divui %{{.+}}, %{{.+}}
 // CHECK: memref.store %{{.+}}, %[[ALLOCA]][%[[COLS]]] : memref<?xi32>
 // CHECK: memref.load %[[ALLOCA]][%{{.+}}] : memref<?xi32>
+
+// -----
+
+func.func @store_block_arg_dynamic_offset(%buf: memref<2x?xi32, strided<[?, 1], offset: ?>>, %v: i32) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  memref.store %v, %buf[%c1, %c0] : memref<2x?xi32, strided<[?, 1], offset: ?>>
+  return
+}
+// CHECK-LABEL: func.func @store_block_arg_dynamic_offset
+// CHECK-SAME: (%[[BUF:.+]]: memref<?xi32, strided<[1], offset: ?>>, %[[V:.+]]: i32)
+// CHECK: %[[C2:.+]] = arith.constant 2 : index
+// CHECK: %[[SIZE:.+]] = memref.dim %[[BUF]], %{{.+}}
+// CHECK: %[[COLS:.+]] = arith.divui %[[SIZE]], %[[C2]]
+// CHECK: memref.store %[[V]], %[[BUF]][%[[COLS]]] : memref<?xi32, strided<[1], offset: ?>>
+
+// -----
+
+func.func @store_block_arg_padded_stride(%buf: memref<2x3xi32, strided<[8, 1]>>, %v: i32) {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  memref.store %v, %buf[%c1, %c2] : memref<2x3xi32, strided<[8, 1]>>
+  return
+}
+// CHECK-LABEL: func.func @store_block_arg_padded_stride
+// CHECK-SAME: (%[[BUF:.+]]: memref<11xi32>, %[[V:.+]]: i32)
+// CHECK: %[[C10:.+]] = arith.constant 10 : index
+// CHECK: memref.store %[[V]], %[[BUF]][%[[C10]]] : memref<11xi32>

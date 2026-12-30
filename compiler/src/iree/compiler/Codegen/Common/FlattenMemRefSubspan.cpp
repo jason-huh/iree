@@ -37,6 +37,7 @@
 #include "iree/compiler/Codegen/Transforms/Transforms.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
 #include "iree/compiler/Dialect/Util/IR/UtilDialect.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -111,8 +112,30 @@ struct FlattenMemRefTypeConverter final : TypeConverter {
       if (offset != 0) {
         layoutAttr = StridedLayoutAttr::get(type.getContext(), offset, {1});
       }
-      int64_t staticShape =
-          type.hasStaticShape() ? type.getNumElements() : ShapedType::kDynamic;
+      // The flattened size is the span of the strided layout, not the product
+      // of the dimensions. Those differ for padded static strides, and a
+      // static shape with a dynamic stride has a dynamic span.
+      int64_t staticShape = ShapedType::kDynamic;
+      if (type.hasStaticShape()) {
+        if (llvm::any_of(strides, ShapedType::isDynamic)) {
+          staticShape = ShapedType::kDynamic;
+        } else if (type.getRank() == 0) {
+          staticShape = 1;
+        } else {
+          staticShape = 1;
+          bool empty = false;
+          for (auto [dim, stride] : llvm::zip_equal(type.getShape(), strides)) {
+            if (dim == 0) {
+              empty = true;
+              break;
+            }
+            staticShape += (dim - 1) * stride;
+          }
+          if (empty) {
+            staticShape = 0;
+          }
+        }
+      }
       return MemRefType::get(staticShape, type.getElementType(), layoutAttr,
                              type.getMemorySpace());
     });
@@ -351,6 +374,39 @@ struct FlattenReinterpretCast : OpConversionPattern<memref::ReinterpretCastOp> {
 // Linearizing Patterns
 //===----------------------------------------------------------------------===//
 
+/// Returns true when `type` has a dynamic stride that cannot be recovered from
+/// the memref sizes. Size-based linearization assumes a packed layout, so a
+/// dynamic stride is only recoverable when some trailing dimension is also
+/// dynamic. A static stride that does not match the packed stride is likewise
+/// not recoverable from sizes alone.
+static bool hasUnrecoverableStride(MemRefType type) {
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(type.getStridesAndOffset(strides, offset))) {
+    return false;
+  }
+
+  int64_t packedStride = 1;
+  for (int64_t i = type.getRank() - 1; i >= 0; --i) {
+    int64_t stride = strides[i];
+    if (ShapedType::isDynamic(stride)) {
+      if (!ShapedType::isDynamic(packedStride)) {
+        return true;
+      }
+    } else if (!ShapedType::isDynamic(packedStride) && stride != packedStride) {
+      return true;
+    }
+
+    int64_t dim = type.getDimSize(i);
+    if (ShapedType::isDynamic(dim) || ShapedType::isDynamic(packedStride)) {
+      packedStride = ShapedType::kDynamic;
+    } else {
+      packedStride *= dim;
+    }
+  }
+  return false;
+}
+
 /// Generates IR to perform index linearization with the given `indices`
 /// indexing into the given memref `sourceValue`.
 static Value linearizeIndices(Value sourceValue, ValueRange indices,
@@ -399,6 +455,12 @@ static Value linearizeIndices(Value sourceValue, ValueRange indices,
     }
   }
   if (dims.empty()) {
+    // Size-based linearization rebuilds packed strides from dimensions. Refuse
+    // layouts whose strides cannot be recovered that way instead of emitting a
+    // packed index for a non-packed memref.
+    if (hasUnrecoverableStride(sourceType)) {
+      return nullptr;
+    }
     auto getDimValues = [&](MemRefType type, ValueRange dynamicDims) {
       auto shape = type.getShape();
       int dynamicDimIndex = 0;
