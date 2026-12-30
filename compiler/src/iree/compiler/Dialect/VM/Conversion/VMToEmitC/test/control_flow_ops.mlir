@@ -962,3 +962,41 @@ vm.module @my_module {
     vm.return %result : !vm.ref<?>
   }
 }
+
+// -----
+
+// Internal calls own their ref arguments and release them. The caller must
+// retain the copy it passes so the original ref stays live.
+vm.module @my_module {
+  vm.func @internal_ref_fn(%arg0 : !vm.ref<?>) -> !vm.ref<?> {
+    vm.return %arg0 : !vm.ref<?>
+  }
+
+  // CHECK-LABEL: emitc.func private @my_module_call_internal_ref
+  vm.func @call_internal_ref(%arg0 : !vm.ref<?>) -> !vm.ref<?> {
+    // CHECK: %[[ARGREF:.+]] = "emitc.variable"() <{value = #emitc.opaque<"">}> : () -> !emitc.lvalue<!emitc.opaque<"iree_vm_ref_t">>
+    // CHECK: %[[ARGREFPTR:.+]] = address_of %[[ARGREF]] : !emitc.lvalue<!emitc.opaque<"iree_vm_ref_t">>
+    // CHECK: call_opaque "iree_vm_ref_retain"(%arg3, %[[ARGREFPTR]])
+    // CHECK: call @my_module_internal_ref_fn(%arg0, %arg1, %arg2, %[[ARGREFPTR]],
+    %0 = vm.call @internal_ref_fn(%arg0) : (!vm.ref<?>) -> !vm.ref<?>
+    vm.return %0 : !vm.ref<?>
+  }
+}
+
+// -----
+
+// Imported calls borrow ref arguments. The caller copies without retaining;
+// the import shim retains into the argument buffer.
+vm.module @my_module {
+  vm.import private @imported_ref_fn(%arg0 : !vm.ref<?>) -> !vm.ref<?>
+
+  // CHECK-LABEL: emitc.func private @my_module_call_imported_ref
+  vm.func @call_imported_ref(%arg0 : !vm.ref<?>) -> !vm.ref<?> {
+    // CHECK: %[[ARGREF:.+]] = "emitc.variable"() <{value = #emitc.opaque<"">}> : () -> !emitc.lvalue<!emitc.opaque<"iree_vm_ref_t">>
+    // CHECK: %[[ARGREFPTR:.+]] = address_of %[[ARGREF]] : !emitc.lvalue<!emitc.opaque<"iree_vm_ref_t">>
+    // CHECK: call_opaque "iree_vm_ref_assign"(%arg3, %[[ARGREFPTR]])
+    // CHECK: call @my_module_call_{{.*}}_import_shim(%arg0, %{{.+}}, %[[ARGREFPTR]],
+    %0 = vm.call @imported_ref_fn(%arg0) : (!vm.ref<?>) -> !vm.ref<?>
+    vm.return %0 : !vm.ref<?>
+  }
+}

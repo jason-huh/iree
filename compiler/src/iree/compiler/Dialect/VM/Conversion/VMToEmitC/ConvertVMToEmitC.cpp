@@ -2916,6 +2916,9 @@ class CallOpConversion : public EmitCConversionPattern<OpTy> {
     int operandIndex = 0;
     int numInputs =
         importOp ? importOp.getFunctionType().getNumInputs() : operands.size();
+    // Internal callees own their ref arguments and release them on return.
+    // Imports borrow refs, matching iree_vm_function_call_t.
+    const bool retainRefs = importOp == nullptr;
     for (int i = 0; i < numInputs; i++) {
       if (importOp && importOp.isFuncArgumentVariadic(i)) {
         auto variadicCallOp = cast<IREE::VM::CallVariadicOp>(op);
@@ -2934,8 +2937,8 @@ class CallOpConversion : public EmitCConversionPattern<OpTy> {
         int numOps = isa<TupleType>(type) ? cast<TupleType>(type).size() : 1;
         for (int i = 0; i < size; i++) {
           for (int j = 0; j < numOps; j++) {
-            FailureOr<Value> updatedOperand =
-                updateOperand(operands[operandIndex], rewriter, loc);
+            FailureOr<Value> updatedOperand = updateOperand(
+                operands[operandIndex], rewriter, loc, retainRefs);
             if (failed(updatedOperand)) {
               return failure();
             }
@@ -2944,8 +2947,8 @@ class CallOpConversion : public EmitCConversionPattern<OpTy> {
           }
         }
       } else {
-        FailureOr<Value> updatedOperand =
-            updateOperand(operands[operandIndex], rewriter, loc);
+        FailureOr<Value> updatedOperand = updateOperand(
+            operands[operandIndex], rewriter, loc, retainRefs);
         if (failed(updatedOperand)) {
           return failure();
         }
@@ -2974,8 +2977,8 @@ class CallOpConversion : public EmitCConversionPattern<OpTy> {
     return success();
   }
 
-  FailureOr<Value> updateOperand(Value operand, OpBuilder &builder,
-                                 Location loc) const {
+  FailureOr<Value> updateOperand(Value operand, OpBuilder &builder, Location loc,
+                                 bool retain) const {
     auto ctx = builder.getContext();
 
     assert(operand.getType() != emitc::PointerType::get(emitc::OpaqueType::get(
@@ -2993,7 +2996,7 @@ class CallOpConversion : public EmitCConversionPattern<OpTy> {
         builder,
         /*location=*/loc,
         /*type=*/TypeRange{},
-        /*callee=*/"iree_vm_ref_assign",
+        /*callee=*/retain ? "iree_vm_ref_retain" : "iree_vm_ref_assign",
         /*operands=*/ArrayRef<Value>{operandRef, refPtr});
 
     return refPtr;
