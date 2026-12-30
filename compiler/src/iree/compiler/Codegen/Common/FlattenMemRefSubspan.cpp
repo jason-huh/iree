@@ -374,37 +374,34 @@ struct FlattenReinterpretCast : OpConversionPattern<memref::ReinterpretCastOp> {
 // Linearizing Patterns
 //===----------------------------------------------------------------------===//
 
-/// Returns true when `type` has a dynamic stride that cannot be recovered from
-/// the memref sizes. Size-based linearization assumes a packed layout, so a
-/// dynamic stride is only recoverable when some trailing dimension is also
-/// dynamic. A static stride that does not match the packed stride is likewise
-/// not recoverable from sizes alone.
-static bool hasUnrecoverableStride(MemRefType type) {
+/// Returns true when every stride of `type` is a compile-time constant.
+static bool hasStaticStrides(MemRefType type) {
   SmallVector<int64_t> strides;
   int64_t offset;
   if (failed(type.getStridesAndOffset(strides, offset))) {
     return false;
   }
+  return llvm::none_of(strides, ShapedType::isDynamic);
+}
 
-  int64_t packedStride = 1;
-  for (int64_t i = type.getRank() - 1; i >= 0; --i) {
-    int64_t stride = strides[i];
-    if (ShapedType::isDynamic(stride)) {
-      if (!ShapedType::isDynamic(packedStride)) {
-        return true;
-      }
-    } else if (!ShapedType::isDynamic(packedStride) && stride != packedStride) {
-      return true;
-    }
-
-    int64_t dim = type.getDimSize(i);
-    if (ShapedType::isDynamic(dim) || ShapedType::isDynamic(packedStride)) {
-      packedStride = ShapedType::kDynamic;
-    } else {
-      packedStride *= dim;
-    }
+/// Creates the flattened span of a subview with static strides:
+/// 1 + sum_i (size_i - 1) * stride_i. Element count is not enough when the
+/// source layout is padded.
+static Value createStaticStrideSpanValue(MemRefType type,
+                                         ArrayRef<OpFoldResult> sizes,
+                                         Location loc, OpBuilder &builder) {
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(type.getStridesAndOffset(strides, offset)) ||
+      llvm::any_of(strides, ShapedType::isDynamic)) {
+    return nullptr;
   }
-  return false;
+
+  AffineExpr spanExpr = builder.getAffineConstantExpr(1);
+  for (auto [index, stride] : llvm::enumerate(strides)) {
+    spanExpr = spanExpr + (builder.getAffineSymbolExpr(index) - 1) * stride;
+  }
+  return affine::makeComposedAffineApply(builder, loc, spanExpr, sizes);
 }
 
 /// Generates IR to perform index linearization with the given `indices`
@@ -455,10 +452,11 @@ static Value linearizeIndices(Value sourceValue, ValueRange indices,
     }
   }
   if (dims.empty()) {
-    // Size-based linearization rebuilds packed strides from dimensions. Refuse
-    // layouts whose strides cannot be recovered that way instead of emitting a
-    // packed index for a non-packed memref.
-    if (hasUnrecoverableStride(sourceType)) {
+    // Size-based linearization rebuilds packed strides from dimensions. That
+    // is valid only for identity layouts, where the strides are defined by the
+    // sizes. An explicit dynamic stride is a runtime value and must not be
+    // inferred from sizes. Static strides are handled above.
+    if (!sourceType.getLayout().isIdentity()) {
       return nullptr;
     }
     auto getDimValues = [&](MemRefType type, ValueRange dynamicDims) {
@@ -525,12 +523,25 @@ struct FlattenSubView final : OpConversionPattern<memref::SubViewOp> {
     if (!neededResultType || !isRankZeroOrOneMemRef(neededResultType)) {
       return failure();
     }
-    Value size = createTotalElementCountValue(op.getType(), op.getSizes(),
-                                              op.getLoc(), rewriter);
     SmallVector<Value> offsets = mlir::getValueOrCreateConstantIndexOp(
         rewriter, op.getLoc(), op.getMixedOffsets());
     Value linearOffset =
         linearizeIndices(op.getSource(), offsets, op.getLoc(), rewriter);
+    if (!linearOffset) {
+      return op.emitOpError() << "failed to linearize index";
+    }
+    auto resultType = cast<MemRefType>(op.getResult().getType());
+    Value size;
+    if (hasStaticStrides(resultType)) {
+      size = createStaticStrideSpanValue(resultType, op.getMixedSizes(),
+                                         op.getLoc(), rewriter);
+    } else if (resultType.getLayout().isIdentity()) {
+      size = createTotalElementCountValue(op.getType(), op.getSizes(),
+                                          op.getLoc(), rewriter);
+    }
+    if (!size) {
+      return op.emitOpError() << "failed to compute flattened subview size";
+    }
     Value stride = arith::ConstantIndexOp::create(rewriter, op.getLoc(), 1);
     Value newSubView = memref::SubViewOp::create(
         rewriter, op.getLoc(), adaptor.getSource(), ValueRange({linearOffset}),
@@ -754,13 +765,59 @@ struct FlattenDimOp final : OpConversionPattern<memref::DimOp> {
     Location loc = dimOp.getLoc();
     Value flatSize =
         memref::DimOp::create(rewriter, loc, adaptor.getSource(), 0);
-    if (staticProduct == 1) {
-      rewriter.replaceOp(dimOp, flatSize);
+
+    // Identity layouts are packed, so the flattened size is the product of the
+    // dimensions and the dynamic size is that product divided by the static
+    // dimensions.
+    if (sourceType.getLayout().isIdentity()) {
+      if (staticProduct == 1) {
+        rewriter.replaceOp(dimOp, flatSize);
+        return success();
+      }
+      Value divisor =
+          arith::ConstantIndexOp::create(rewriter, loc, staticProduct);
+      rewriter.replaceOpWithNewOp<arith::DivUIOp>(dimOp, flatSize, divisor);
       return success();
     }
-    Value divisor =
-        arith::ConstantIndexOp::create(rewriter, loc, staticProduct);
-    rewriter.replaceOpWithNewOp<arith::DivUIOp>(dimOp, flatSize, divisor);
+
+    // For a non-identity layout the flattened size is the span, not the
+    // element count. A single dynamic dimension can be recovered only when
+    // every stride is static:
+    //   span = 1 + sum_i (size_i - 1) * stride_i
+    SmallVector<int64_t> strides;
+    int64_t offset;
+    if (failed(sourceType.getStridesAndOffset(strides, offset)) ||
+        llvm::any_of(strides, ShapedType::isDynamic)) {
+      return dimOp.emitOpError()
+             << "failed to recover dynamic dimension from flattened memref";
+    }
+
+    int64_t knownSpan = 1;
+    int64_t dynamicStride = 0;
+    for (int64_t i = 0, e = sourceType.getRank(); i < e; ++i) {
+      if (sourceType.isDynamicDim(i)) {
+        dynamicStride = strides[i];
+        continue;
+      }
+      knownSpan += (sourceType.getDimSize(i) - 1) * strides[i];
+    }
+    if (dynamicStride <= 0) {
+      return dimOp.emitOpError()
+             << "failed to recover dynamic dimension from flattened memref";
+    }
+
+    // size = (span - knownSpan) / stride + 1
+    Value known = arith::ConstantIndexOp::create(rewriter, loc, knownSpan);
+    Value adjusted =
+        arith::SubIOp::create(rewriter, loc, flatSize, known);
+    Value strideValue =
+        arith::ConstantIndexOp::create(rewriter, loc, dynamicStride);
+    Value divided = adjusted;
+    if (dynamicStride != 1) {
+      divided = arith::DivUIOp::create(rewriter, loc, adjusted, strideValue);
+    }
+    Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
+    rewriter.replaceOpWithNewOp<arith::AddIOp>(dimOp, divided, one);
     return success();
   }
 };
